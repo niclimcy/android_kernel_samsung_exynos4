@@ -126,6 +126,13 @@ enum {
 #define EBPF_SCRATCH_TO_ARM_FP(x) (x)
 #endif
 
+/* Offset from ARM_FP to the stack pointer at function entry. */
+#ifdef CONFIG_FRAME_POINTER
+#define ORIG_SP_OFFSET	4
+#else
+#define ORIG_SP_OFFSET	(4 * hweight16(CALLEE_PUSH_MASK))
+#endif
+
 #define TMP_REG_1	(MAX_BPF_JIT_REG + 0)	/* TEMP Register 1 */
 #define TMP_REG_2	(MAX_BPF_JIT_REG + 1)	/* TEMP Register 2 */
 #define TCALL_CNT	(MAX_BPF_JIT_REG + 2)	/* Tail Call Count */
@@ -206,6 +213,7 @@ struct jit_ctx {
 	unsigned int epilogue_offset;
 	unsigned int cpu_architecture;
 	u32 flags;
+	bool extra_pass;
 	u32 *offsets;
 	u32 *target;
 	u32 stack_size;
@@ -1528,6 +1536,11 @@ static void build_prologue(struct jit_ctx *ctx)
 	const s8 *bpf_r1 = bpf2a32[BPF_REG_1];
 	const s8 *bpf_fp = bpf2a32[BPF_REG_FP];
 	const s8 *tcc = bpf2a32[TCALL_CNT];
+	const s8 *tmp = bpf2a32[TMP_REG_1];
+	const s8 *tmp2 = bpf2a32[TMP_REG_2];
+	/* Subprograms get r1-r5 like a helper does (AAPCS, 64-bit arguments). */
+	const bool is_subprog = ctx->prog->aux->func_idx != 0;
+	int i;
 
 	/* Save callee saved registers. */
 #ifdef CONFIG_FRAME_POINTER
@@ -1539,6 +1552,12 @@ static void build_prologue(struct jit_ctx *ctx)
 	emit(ARM_PUSH(CALLEE_PUSH_MASK), ctx);
 	emit(ARM_MOV_R(ARM_FP, ARM_SP), ctx);
 #endif
+	/* r2/r3 (argument 2) are about to be used for the BPF frame pointer. */
+	if (is_subprog) {
+		emit(ARM_MOV_R(tmp2[1], ARM_R2), ctx);
+		emit(ARM_MOV_R(tmp2[0], ARM_R3), ctx);
+	}
+
 	/* mov r3, #0 */
 	/* sub r2, sp, #SCRATCH_SIZE */
 	emit(ARM_MOV_I(bpf_r1[0], 0), ctx);
@@ -1555,6 +1574,19 @@ static void build_prologue(struct jit_ctx *ctx)
 	/* Initialize Tail Count */
 	emit(ARM_MOV_I(bpf_r1[1], 0), ctx);
 	emit_a32_mov_r64(true, tcc, bpf_r1, ctx);
+
+	if (is_subprog) {
+		/* Arguments 3-5 are on the caller's stack, 8 bytes each. */
+		emit_a32_mov_r64(true, bpf2a32[BPF_REG_2], tmp2, ctx);
+		for (i = 0; i < 3; i++) {
+			emit(ARM_LDRD_I(tmp[1], ARM_FP,
+					ORIG_SP_OFFSET + i * 8), ctx);
+			emit(ARM_STRD_I(tmp[1], ARM_FP,
+					EBPF_SCRATCH_TO_ARM_FP(bpf2a32[BPF_REG_3 + i][1])),
+			     ctx);
+		}
+		emit(ARM_MOV_R(bpf_r1[0], ARM_R1), ctx);
+	}
 
 	/* Move BPF_CTX to BPF_R1 */
 	emit(ARM_MOV_R(bpf_r1[1], arm_r0), ctx);
@@ -1576,6 +1608,46 @@ static void build_epilogue(struct jit_ctx *ctx)
 	emit(ARM_MOV_R(ARM_SP, ARM_FP), ctx);
 	emit(ARM_POP(CALLEE_POP_MASK), ctx);
 #endif
+}
+
+/*
+ * *(size *)(dst + off) += src, without fetch. ldrex/strex retry loop; the
+ * data pair is the TMP_REG_1 pair (r6 low, r7 high: ldrexd needs an even
+ * register followed by the next one), IP holds the address, LR the strex
+ * status. BPF_ADD without BPF_FETCH implies no ordering, so no dmb.
+ */
+static void emit_atomic_add(const s8 dst, const s8 src[], s16 off,
+			    struct jit_ctx *ctx, const u8 sz)
+{
+	const s8 *tmp = bpf2a32[TMP_REG_1];
+	const s8 *tmp2 = bpf2a32[TMP_REG_2];
+	const s8 *rs;
+	s8 rd = arm_bpf_get_reg32(dst, tmp2[1], ctx);
+
+	if (off) {
+		emit_a32_mov_i(ARM_IP, off, ctx);
+		emit(ARM_ADD_R(ARM_IP, ARM_IP, rd), ctx);
+	} else {
+		emit(ARM_MOV_R(ARM_IP, rd), ctx);
+	}
+
+	rs = arm_bpf_get_reg64(src, tmp2, ctx);
+	if (sz == BPF_W) {
+		emit(ARM_LDREX(tmp[1], ARM_IP), ctx);
+		emit(ARM_ADD_R(tmp[1], tmp[1], rs[1]), ctx);
+		emit(ARM_STREX(ARM_LR, tmp[1], ARM_IP), ctx);
+		emit(ARM_CMP_I(ARM_LR, 0), ctx);
+		/* Branch offset is relative to PC + 8: back four instructions. */
+		_emit(ARM_COND_NE, ARM_B(-6), ctx);
+	} else {
+		emit(ARM_LDREXD(tmp[1], ARM_IP), ctx);
+		emit(ARM_ADDS_R(tmp[1], tmp[1], rs[1]), ctx);
+		emit(ARM_ADC_R(tmp[0], tmp[0], rs[0]), ctx);
+		emit(ARM_STREXD(ARM_LR, tmp[1], ARM_IP), ctx);
+		emit(ARM_CMP_I(ARM_LR, 0), ctx);
+		/* Back five instructions. */
+		_emit(ARM_COND_NE, ARM_B(-7), ctx);
+	}
 }
 
 /*
@@ -1852,8 +1924,25 @@ exit:
 	{
 		u64 val = (u32)imm | (u64)insn[1].imm << 32;
 
-		if (insn->src_reg == BPF_PSEUDO_FUNC)
+		if (insn->src_reg == BPF_PSEUDO_FUNC) {
+#if __LINUX_ARM_ARCH__ < 7
 			goto notyet;
+#else
+			/*
+			 * The address is only known in the extra pass, so the
+			 * size must not depend on the value. That includes the
+			 * high word: jit_subprogs() sign-extends the 32-bit
+			 * address, so it is 0 in the first pass and -1 later.
+			 */
+			rd = is_stacked(dst_lo) ? tmp : dst;
+			emit(ARM_MOVW(rd[1], (u32)val & 0xffff), ctx);
+			emit(ARM_MOVT(rd[1], (u32)val >> 16), ctx);
+			emit(ARM_MOVW(rd[0], (u32)(val >> 32) & 0xffff), ctx);
+			emit(ARM_MOVT(rd[0], (u32)(val >> 32) >> 16), ctx);
+			arm_bpf_put_reg64(dst, rd, ctx);
+			return 1;
+#endif
+		}
 
 		emit_a32_mov_i64(dst, val, ctx);
 
@@ -1898,7 +1987,11 @@ exit:
 	/* Atomic ops */
 	case BPF_STX | BPF_ATOMIC | BPF_W:
 	case BPF_STX | BPF_ATOMIC | BPF_DW:
-		goto notyet;
+		/* ldrexd needs ARMv6K, so require ARMv7 for both. */
+		if (imm != BPF_ADD || __LINUX_ARM_ARCH__ < 7)
+			goto notyet;
+		emit_atomic_add(dst_lo, src, off, ctx, BPF_SIZE(code));
+		break;
 	/* STX: *(size *)(dst + off) = src */
 	case BPF_STX | BPF_MEM | BPF_W:
 	case BPF_STX | BPF_MEM | BPF_H:
@@ -2056,10 +2149,22 @@ go_jmp:
 		const s8 *r3 = bpf2a32[BPF_REG_3];
 		const s8 *r4 = bpf2a32[BPF_REG_4];
 		const s8 *r5 = bpf2a32[BPF_REG_5];
-		const u32 func = (u32)__bpf_call_base + (u32)imm;
+		u32 func = (u32)__bpf_call_base + (u32)imm;
 
-		if (insn->src_reg == BPF_PSEUDO_CALL)
+		if (insn->src_reg == BPF_PSEUDO_CALL) {
+#if __LINUX_ARM_ARCH__ < 7
 			goto notyet;
+#else
+			u64 addr;
+			bool fixed;
+
+			if (bpf_jit_get_func_addr(ctx->prog, insn,
+						  ctx->extra_pass, &addr,
+						  &fixed))
+				return -EINVAL;
+			func = (u32)addr;
+#endif
+		}
 
 		emit_a32_mov_r64(true, r0, r1, ctx);
 		emit_a32_mov_r64(true, r1, r2, ctx);
@@ -2067,7 +2172,13 @@ go_jmp:
 		emit_push_r64(r4, ctx);
 		emit_push_r64(r3, ctx);
 
-		emit_a32_mov_i(tmp[1], func, ctx);
+		if (insn->src_reg == BPF_PSEUDO_CALL) {
+			/* Callee address changes between passes, keep the size. */
+			emit(ARM_MOVW(tmp[1], func & 0xffff), ctx);
+			emit(ARM_MOVT(tmp[1], func >> 16), ctx);
+		} else {
+			emit_a32_mov_i(tmp[1], func, ctx);
+		}
 		emit_blx_r(tmp[1], ctx);
 
 		emit(ARM_ADD_I(ARM_SP, ARM_SP, imm8m(24)), ctx); // callee clean
@@ -2148,11 +2259,19 @@ bool bpf_jit_needs_zext(void)
 	return true;
 }
 
+/* Kept between the two compiles of a subprogram (see jit_subprogs()). */
+struct arm_jit_data {
+	struct bpf_binary_header *header;
+	struct jit_ctx ctx;
+};
+
 struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 {
 	struct bpf_prog *tmp, *orig_prog = prog;
 	struct bpf_binary_header *header;
+	struct arm_jit_data *jit_data;
 	bool tmp_blinded = false;
+	bool extra_pass = false;
 	struct jit_ctx ctx;
 	unsigned int tmp_idx;
 	unsigned int image_size;
@@ -2177,6 +2296,24 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 		prog = tmp;
 	}
 
+	jit_data = prog->aux->jit_data;
+	if (!jit_data) {
+		jit_data = kzalloc(sizeof(*jit_data), GFP_KERNEL);
+		if (!jit_data) {
+			prog = orig_prog;
+			goto out;
+		}
+		prog->aux->jit_data = jit_data;
+	}
+	if (jit_data->ctx.offsets) {
+		ctx = jit_data->ctx;
+		header = jit_data->header;
+		image_ptr = (u8 *)ctx.target;
+		image_size = sizeof(u32) * ctx.idx;
+		extra_pass = true;
+		goto skip_init_ctx;
+	}
+
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.prog = prog;
 	ctx.cpu_architecture = cpu_architecture();
@@ -2187,7 +2324,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 	ctx.offsets = kcalloc(prog->len, sizeof(int), GFP_KERNEL);
 	if (ctx.offsets == NULL) {
 		prog = orig_prog;
-		goto out;
+		goto out_jit_data;
 	}
 
 	/* 1) fake pass to find in the length of the JITed code,
@@ -2251,7 +2388,9 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 
 	/* 2.) Actual pass to generate final JIT code */
 	ctx.target = (u32 *) image_ptr;
+skip_init_ctx:
 	ctx.idx = 0;
+	ctx.extra_pass = extra_pass;
 
 	build_prologue(&ctx);
 
@@ -2265,17 +2404,31 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 	/* 3.) Extra pass to validate JITed Code */
 	if (validate_code(&ctx))
 		goto out_free;
+	/* Calls and function addresses must not change the size. */
+	if (extra_pass && sizeof(u32) * ctx.idx != image_size)
+		goto out_free;
 	flush_icache_range((u32)header, (u32)(ctx.target + ctx.idx));
 
 	if (bpf_jit_enable > 1)
 		/* there are 2 passes here */
 		bpf_jit_dump(prog->len, image_size, 2, ctx.target);
 
-	if (bpf_jit_binary_lock_ro(header))
-		goto out_free;
+	/* A subprogram is compiled again once all callee addresses are known;
+	 * the image has to stay writable until then.
+	 */
+	if (!prog->is_func || extra_pass) {
+		if (bpf_jit_binary_lock_ro(header))
+			goto out_free;
+	} else {
+		jit_data->ctx = ctx;
+		jit_data->header = header;
+	}
 	prog->bpf_func = (void *)ctx.target;
 	prog->jited = 1;
 	prog->jited_len = image_size;
+
+	if (prog->is_func && !extra_pass)
+		goto out;
 
 out_imms:
 #if __LINUX_ARM_ARCH__ < 7
@@ -2284,6 +2437,9 @@ out_imms:
 #endif
 out_off:
 	kfree(ctx.offsets);
+out_jit_data:
+	kfree(jit_data);
+	prog->aux->jit_data = NULL;
 out:
 	if (tmp_blinded)
 		bpf_jit_prog_release_other(prog, prog == orig_prog ?
@@ -2293,7 +2449,33 @@ out:
 out_free:
 	image_ptr = NULL;
 	bpf_jit_binary_free(header);
-	prog = orig_prog;
+	if (extra_pass) {
+		/* Make jit_subprogs() see that the image is gone. */
+		prog->bpf_func = NULL;
+		prog->jited = 0;
+		prog->jited_len = 0;
+	} else {
+		prog = orig_prog;
+	}
 	goto out_imms;
 }
 
+void bpf_jit_free(struct bpf_prog *prog)
+{
+	struct arm_jit_data *jit_data = prog->aux->jit_data;
+
+	/* jit_subprogs() failed between the two compiles of a subprogram. */
+	if (jit_data) {
+#if __LINUX_ARM_ARCH__ < 7
+		if (jit_data->ctx.imm_count)
+			kfree(jit_data->ctx.imms);
+#endif
+		kfree(jit_data->ctx.offsets);
+		kfree(jit_data);
+		prog->aux->jit_data = NULL;
+	}
+
+	if (prog->jited)
+		bpf_jit_binary_free((void *)((unsigned long)prog->bpf_func & PAGE_MASK));
+	bpf_prog_unlock_free(prog);
+}

@@ -81,6 +81,10 @@
 #define ARM_INST_LDRB_R		0x07d00000
 #define ARM_INST_LDRSB_I	0x015000d0
 #define ARM_INST_LDRD_I		0x014000d0
+#define ARM_INST_LDREX		0x01900f9f
+#define ARM_INST_LDREXD		0x01b00f9f
+#define ARM_INST_STREX		0x01800f90
+#define ARM_INST_STREXD		0x01a00f90
 #define ARM_INST_LDRH_I		0x015000b0
 #define ARM_INST_LDRH_R		0x019000b0
 #define ARM_INST_LDRSH_I	0x015000f0
@@ -169,6 +173,11 @@
 #define _AL3_SR(inst)	(inst | (1 << 4))
 
 #define ARM_ADD_R(rd, rn, rm)	_AL3_R(ARM_INST_ADD, rd, rn, rm)
+#define ARM_LDREX(rt, rn)	(ARM_INST_LDREX | (rn) << 16 | (rt) << 12)
+#define ARM_LDREXD(rt, rn)	(ARM_INST_LDREXD | (rn) << 16 | (rt) << 12)
+#define ARM_STREX(rd, rt, rn)	(ARM_INST_STREX | (rn) << 16 | (rd) << 12 | (rt))
+#define ARM_STREXD(rd, rt, rn)	(ARM_INST_STREXD | (rn) << 16 | (rd) << 12 | (rt))
+
 #define ARM_ADDS_R(rd, rn, rm)	_AL3_R(ARM_INST_ADDS, rd, rn, rm)
 #define ARM_ADD_I(rd, rn, imm)	_AL3_I(ARM_INST_ADD, rd, rn, imm)
 #define ARM_ADDS_I(rd, rn, imm)	_AL3_I(ARM_INST_ADDS, rd, rn, imm)
