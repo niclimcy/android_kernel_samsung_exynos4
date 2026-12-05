@@ -2698,6 +2698,15 @@ config SND_SOC_MAX9877
 	tristate
 	depends on I2C
 
+config SND_SOC_MC1N2
+	tristate "Yamaha MC-1N2 (YMU823) CODEC"
+	depends on I2C
+	select SND_HWDEP
+	help
+	  Support for the Yamaha MC-1N2 audio codec, used in the Samsung
+	  Galaxy S II (GT-I9100). Ported from the Samsung downstream 3.0
+	  kernel.
+
 config SND_SOC_MC13783
 	tristate
 	depends on MFD_MC13XXX
