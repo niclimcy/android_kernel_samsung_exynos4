@@ -817,7 +817,8 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 		}
 
 		/* Go to pending and await interrupt if appropriate */
-		if (!SBSDIO_CLKAV(clkctl, bus->alp_only) && pendok) {
+		if (!SBSDIO_CLKAV(clkctl, bus->alp_only) && pendok &&
+		    !bus->sdiodev->settings->bus.sdio.oob_irq_supported) {
 			/* Allow only clock-available interrupt */
 			devctl = brcmf_sdiod_readb(bus->sdiodev,
 						   SBSDIO_DEVICE_CTL, &err);
