@@ -21,7 +21,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
-#include <media/i2c/m5mols.h>
+#include <linux/of.h>
 
 #include "m5mols.h"
 #include "m5mols_reg.h"
@@ -544,8 +544,7 @@ static struct v4l2_mbus_framefmt *__find_format(struct m5mols_info *info,
 				enum m5mols_restype type)
 {
 	if (which == V4L2_SUBDEV_FORMAT_TRY)
-		return sd_state ? v4l2_subdev_get_try_format(&info->sd,
-							     sd_state, 0) : NULL;
+		return sd_state ? v4l2_subdev_state_get_format(sd_state, 0) : NULL;
 
 	return &info->ffmt[type];
 }
@@ -750,26 +749,15 @@ static const struct v4l2_subdev_video_ops m5mols_video_ops = {
 
 static int m5mols_sensor_power(struct m5mols_info *info, bool enable)
 {
-	struct v4l2_subdev *sd = &info->sd;
-	struct i2c_client *client = v4l2_get_subdevdata(sd);
 	int ret;
 
 	if (info->power == enable)
 		return 0;
 
 	if (enable) {
-		if (info->set_power) {
-			ret = info->set_power(&client->dev, 1);
-			if (ret)
-				return ret;
-		}
-
 		ret = regulator_bulk_enable(ARRAY_SIZE(supplies), supplies);
-		if (ret) {
-			if (info->set_power)
-				info->set_power(&client->dev, 0);
+		if (ret)
 			return ret;
-		}
 
 		gpiod_set_value(info->reset, 0);
 		info->power = 1;
@@ -780,9 +768,6 @@ static int m5mols_sensor_power(struct m5mols_info *info, bool enable)
 	ret = regulator_bulk_disable(ARRAY_SIZE(supplies), supplies);
 	if (ret)
 		return ret;
-
-	if (info->set_power)
-		info->set_power(&client->dev, 0);
 
 	gpiod_set_value(info->reset, 1);
 
@@ -911,9 +896,8 @@ static const struct v4l2_subdev_core_ops m5mols_core_ops = {
  */
 static int m5mols_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	struct v4l2_mbus_framefmt *format = v4l2_subdev_get_try_format(sd,
-								       fh->state,
-								       0);
+	struct v4l2_mbus_framefmt *format =
+		v4l2_subdev_state_get_format(fh->state, 0);
 
 	*format = m5mols_default_ffmt[0];
 	return 0;
@@ -941,15 +925,9 @@ static irqreturn_t m5mols_irq_handler(int irq, void *data)
 
 static int m5mols_probe(struct i2c_client *client)
 {
-	const struct m5mols_platform_data *pdata = client->dev.platform_data;
 	struct m5mols_info *info;
 	struct v4l2_subdev *sd;
 	int ret;
-
-	if (pdata == NULL) {
-		dev_err(&client->dev, "No platform data\n");
-		return -EINVAL;
-	}
 
 	if (!client->irq) {
 		dev_err(&client->dev, "Interrupt not assigned\n");
@@ -966,9 +944,6 @@ static int m5mols_probe(struct i2c_client *client)
 		return PTR_ERR(info->reset);
 	/* Notice: the "N" in M5MOLS_NRST implies active low */
 	gpiod_set_consumer_name(info->reset, "M5MOLS_NRST");
-
-	info->pdata = pdata;
-	info->set_power	= pdata->set_power;
 
 	ret = devm_regulator_bulk_get(&client->dev, ARRAY_SIZE(supplies),
 				      supplies);
@@ -1034,11 +1009,18 @@ static const struct i2c_device_id m5mols_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, m5mols_id);
 
+static const struct of_device_id m5mols_of_match[] = {
+	{ .compatible = "fujitsu,m5mols" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, m5mols_of_match);
+
 static struct i2c_driver m5mols_i2c_driver = {
 	.driver = {
 		.name	= MODULE_NAME,
+		.of_match_table = m5mols_of_match,
 	},
-	.probe_new	= m5mols_probe,
+	.probe		= m5mols_probe,
 	.remove		= m5mols_remove,
 	.id_table	= m5mols_id,
 };

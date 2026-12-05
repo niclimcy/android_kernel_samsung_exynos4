@@ -20,7 +20,6 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
-#include <media/i2c/m5mols.h>
 #include <media/drv-intf/exynos-fimc.h>
 
 #include "m5mols.h"

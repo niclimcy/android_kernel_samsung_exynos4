@@ -161,7 +161,6 @@ struct m5mols_version {
 
 /**
  * struct m5mols_info - M-5MOLS driver data structure
- * @pdata: platform data
  * @sd: v4l-subdev instance
  * @pad: media pad
  * @irq_waitq: waitqueue for the capture
@@ -181,7 +180,6 @@ struct m5mols_version {
  * @wdr: wide dynamic range control
  * @stabilization: image stabilization control
  * @jpeg_quality: JPEG compression quality control
- * @set_power: optional power callback to the board code
  * @reset: GPIO driving the reset pin of M-5MOLS
  * @lock: mutex protecting the structure fields below
  * @ffmt: current fmt according to resolution type
@@ -195,7 +193,6 @@ struct m5mols_version {
  * @mode: register value for current operation mode
  */
 struct m5mols_info {
-	const struct m5mols_platform_data *pdata;
 	struct v4l2_subdev sd;
 	struct media_pad pad;
 
@@ -225,7 +222,6 @@ struct m5mols_info {
 	struct v4l2_ctrl *stabilization;
 	struct v4l2_ctrl *jpeg_quality;
 
-	int (*set_power)(struct device *dev, int on);
 	struct gpio_desc *reset;
 
 	struct mutex lock;
