@@ -196,6 +196,7 @@
 		touchscreen@20 {
 			compatible = "cypress,aries-touchkey";
 			reg = <0x20>;
+			label = "button-backlight";
 
 			interrupt-parent = <&gpl0>;
 			interrupts = <5 IRQ_TYPE_EDGE_FALLING>;

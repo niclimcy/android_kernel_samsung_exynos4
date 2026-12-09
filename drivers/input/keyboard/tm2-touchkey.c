@@ -276,8 +276,9 @@ static int tm2_touchkey_probe(struct i2c_client *client)
 		return error;
 	}
 
-	/* led device */
-	touchkey->led_dev.name = TM2_TOUCHKEY_DEV_NAME;
+	if (device_property_read_string(&client->dev, "label",
+					&touchkey->led_dev.name))
+		touchkey->led_dev.name = TM2_TOUCHKEY_DEV_NAME;
 	touchkey->led_dev.brightness = LED_ON;
 	touchkey->led_dev.max_brightness = LED_ON;
 	touchkey->led_dev.brightness_set_blocking =
